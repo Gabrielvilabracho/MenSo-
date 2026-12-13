@@ -228,14 +228,34 @@ preserves the current search. Switching projects clears the query, results,
 and selection, and returns to the new project's recent list. The TUI never
 creates a database or session and does not edit memories.
 
-## Private memory exports
+## Exchange memories manually
 
-MenSo's internal export operation writes one project's memories to a new
-local UTF-8 JSON file with permissions `0600`. It does not replace existing
-files or update the source database. There is no export CLI or MCP tool.
+Use `python -m menso.exchange` to transfer one project's memories between
+two existing local MenSo databases. This is **manual exchange**, not
+automatic synchronization. Every command requires an explicit database,
+and export and import also require an explicit project.
 
 **The JSON contains unencrypted memory text.** Treat it as private, keep it
 outside shared directories and version control, and review it before sharing.
+
+For example, to transfer the fictional `garden-demo` project's notes:
+
+```sh
+python -m menso.exchange migrate --database /example/menso/source.sqlite3
+python -m menso.exchange export --database /example/menso/source.sqlite3 \
+  --project garden-demo --output /example/private/garden-demo.json
+
+python -m menso.exchange migrate --database /example/menso/destination.sqlite3
+python -m menso.exchange import --database /example/menso/destination.sqlite3 \
+  --project garden-demo --input /example/private/garden-demo.json
+```
+
+`migrate` prepares UUIDs for **all projects** in the selected database;
+neither `export` nor `import` migrates automatically. Export creates a new
+UTF-8 JSON file with permissions `0600`, without changing the source or
+overwriting an existing file. Import reports inserted and skipped counts:
+reimporting identical memories skips them, and a UUID conflict rejects the
+entire import without overwriting existing memories.
 
 ## Verify
 

@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .session import SessionClosedError, SessionProjectMismatch, _require_text
 
@@ -39,6 +39,58 @@ class ObservationNotEditable(ValueError):
 
 def _fts_literal(query: str) -> str:
     return '"' + query.replace('"', '""') + '"'
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return result
+
+
+def _read_import_document(source: str | Path, project: str) -> list[tuple[str, str, str, str]]:
+    try:
+        document = json.loads(Path(source).read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+    except (ValueError, RecursionError):
+        raise ValueError("Memory import must be valid UTF-8 JSON with unique keys") from None
+    if (
+        not isinstance(document, dict)
+        or set(document) != {"format_version", "project", "memories"}
+        or type(document["format_version"]) is not int
+        or document["format_version"] != 1
+        or not isinstance(document["project"], str)
+        or not isinstance(document["memories"], list)
+    ):
+        raise ValueError("Invalid memory import v1 document")
+    if document["project"] != project:
+        raise ValueError("Import project does not match the destination project")
+
+    fields = ("uuid", "title", "content", "created_at")
+    seen = set()
+    memories = []
+    try:
+        project.encode("utf-8")
+        for row in document["memories"]:
+            if not isinstance(row, dict) or set(row) != set(fields):
+                raise ValueError("Invalid memory fields in import")
+            if any(not isinstance(row[field], str) for field in fields):
+                raise ValueError("Memory import fields must be strings")
+            raw_uuid, title, content, created_at = (row[field] for field in fields)
+            _require_text(title, "title")
+            _require_text(content, "content")
+            for value in (title, content, created_at):
+                value.encode("utf-8")
+            try:
+                identity = str(UUID(raw_uuid))
+            except ValueError:
+                raise ValueError("Invalid memory UUID in import") from None
+            if identity in seen:
+                raise ValueError("Duplicate memory UUID in import")
+            seen.add(identity)
+            memories.append((identity, title, content, created_at))
+    except UnicodeError:
+        raise ValueError("Memory import contains invalid UTF-8 text") from None
+    return memories
 
 
 class SQLiteStorage:
@@ -210,11 +262,15 @@ class SQLiteStorage:
         return True
 
     @staticmethod
-    def _assign_observation_uuid(db: sqlite3.Connection, observation_id: int) -> None:
-        db.execute(
+    def _assign_observation_uuid(
+        db: sqlite3.Connection, observation_id: int, *, portable_uuid: str | None = None,
+    ) -> None:
+        cursor = db.execute(
             "INSERT INTO observation_uuids (observation_id, uuid) VALUES (?, ?)",
-            (observation_id, str(uuid4())),
+            (observation_id, str(uuid4()) if portable_uuid is None else portable_uuid),
         )
+        if portable_uuid is not None and cursor.rowcount != 1:
+            raise sqlite3.IntegrityError("Memory UUID was not inserted")
 
     @classmethod
     def _backfill_observation_uuids(cls, db: sqlite3.Connection) -> None:
@@ -244,12 +300,21 @@ class SQLiteStorage:
 
     @staticmethod
     def _insert_observation(
-        db: sqlite3.Connection, session_id: str, title: str, content: str, *, kind: str
+        db: sqlite3.Connection, session_id: str, title: str, content: str, *,
+        kind: str, created_at: str | None = None,
     ) -> int:
-        cursor = db.execute(
-            "INSERT INTO observations (session_id, title, content, kind) VALUES (?, ?, ?, ?)",
-            (session_id, title, content, kind),
-        )
+        if created_at is None:
+            cursor = db.execute(
+                "INSERT INTO observations (session_id, title, content, kind) VALUES (?, ?, ?, ?)",
+                (session_id, title, content, kind),
+            )
+        else:
+            cursor = db.execute(
+                "INSERT INTO observations (session_id, title, content, kind, created_at) VALUES (?, ?, ?, ?, ?)",
+                (session_id, title, content, kind, created_at),
+            )
+        if created_at is not None and (cursor.rowcount != 1 or cursor.lastrowid is None):
+            raise sqlite3.IntegrityError("Observation was not inserted")
         return cursor.lastrowid
 
     def save(self, project: str, session_id: str, title: str, content: str) -> int:
@@ -458,6 +523,48 @@ class SQLiteStorage:
         finally:
             if staged is not None:
                 staged.unlink(missing_ok=True)
+
+    def import_project_memories(self, source: str | Path, project: str) -> dict[str, int]:
+        """Import a validated v1 snapshot into an existing, UUID-migrated database."""
+        _require_text(project, "project")
+        memories = _read_import_document(source, project)
+        if not self._database_path.exists():
+            raise FileNotFoundError("MenSo destination database does not exist")
+
+        with self._write_transaction(create=False) as db:
+            if db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'observation_uuids'"
+            ).fetchone() is None:
+                raise ValueError("MenSo destination database requires the UUID migration before importing")
+            pending = []
+            for identity, title, content, created_at in memories:
+                # Read only an equality flag, never the existing (potentially foreign) text.
+                existing = db.execute("""
+                    SELECT s.project = ? AND o.kind = 'memory' AND o.title = ?
+                        AND o.content = ? AND o.created_at = ?
+                    FROM observation_uuids AS u
+                    LEFT JOIN observations AS o ON o.id = u.observation_id
+                    LEFT JOIN sessions AS s ON s.id = o.session_id
+                    WHERE u.uuid = ?
+                """, (project, title, content, created_at, identity)).fetchone()
+                if existing is None:
+                    pending.append((identity, title, content, created_at))
+                elif not existing[0]:
+                    raise ValueError("Memory UUID conflict; no memories were imported")
+
+            if pending:
+                session_id = f"import:{uuid4()}"
+                session = db.execute(
+                    "INSERT INTO sessions (id, project) VALUES (?, ?)", (session_id, project)
+                )
+                if session.rowcount != 1:
+                    raise sqlite3.IntegrityError("Import session was not inserted")
+                for identity, title, content, created_at in pending:
+                    observation_id = self._insert_observation(
+                        db, session_id, title, content, kind="memory", created_at=created_at,
+                    )
+                    self._assign_observation_uuid(db, observation_id, portable_uuid=identity)
+        return {"inserted": len(pending), "skipped": len(memories) - len(pending)}
 
     def search(self, project: str, query: str) -> list[dict[str, int | str]]:
         if not self._database_path.exists():
