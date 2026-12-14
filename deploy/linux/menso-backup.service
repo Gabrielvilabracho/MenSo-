@@ -1,0 +1,15 @@
+[Unit]
+Description=MenSo pilot backup job (example)
+BindsTo=var-lib-menso.mount
+After=var-lib-menso.mount
+
+[Service]
+Type=oneshot
+User=menso
+Group=menso
+NoNewPrivileges=yes
+UMask=0077
+Restart=no
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/menso/pilot.env
+ExecStart=/opt/menso/current/.venv/bin/python -B /opt/menso/current/deploy/linux/backup_job.py --mount /var/lib/menso --uuid ${MENSO_DATA_UUID} --database /var/lib/menso/memory.sqlite3 --bucket ${MENSO_BACKUP_BUCKET} --prefix ${MENSO_BACKUP_PREFIX}

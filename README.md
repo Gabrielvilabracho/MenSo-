@@ -49,6 +49,52 @@ With `--transport streamable-http` and `--http-auth-verifier FILE`, add `--http-
 
 This separates writes and summaries for chats of one operator, **not access between users**. `mem_search` and `mem_context` still read the shared project. The chat ID does not authenticate requests, grant permissions, or select a project. HTTP still does not expose session closure, editing, or history.
 
+#### Linux pilot: require the data volume
+
+[`deploy/linux/menso.service`](deploy/linux/menso.service) is an example, not installed or enabled by the application. It assumes a dedicated `menso` user and group, a root-managed release at `/opt/menso/current`, and a project configured under `/etc/menso/project`. Use the private verifier described above, owned by `menso`.
+
+Configure `/var/lib/menso` as the mount point of the intended data filesystem and set `MENSO_DATA_UUID=<filesystem-uuid>` in root-managed `/etc/menso/pilot.env`. Use the **filesystem UUID**, not the disk, partition, or cloud volume ID. The unit runs the preflight as `menso`; Linux util-linux `/usr/bin/findmnt` must be available and able to report the live volume's UUID to that user. Missing, unverifiable, and mismatched mounts block startup. `memory.sqlite3` must be directly under the mount, not a symlink.
+
+Keep the underlying `/var/lib/menso` directory on the **root filesystem unwritable by `menso`**. Grant the service write access only on the mounted data filesystem. Keep paths and mount settings under administrator control, and stop MenSo before intentionally changing the mount. If changing the data path, update the mount unit dependency and both service commands together.
+
+Before using this example, check it on a disposable Linux host with systemd. With a matching temporary volume and a synthetic Bearer, verify startup on `127.0.0.1:8000`. Repeat with the volume missing, a different UUID, or an escaping database symlink; startup must fail with no listener and no database creation. A syntax check alone does not establish this behavior. The loopback-only and no-tunnel warning still applies.
+
+#### Linux pilot: create a verified local backup
+
+Run the deployment command with an existing SQLite source and a new destination file:
+
+```sh
+.venv/bin/python -B deploy/linux/backup_sqlite.py \
+  --source /var/lib/menso/memory.sqlite3 \
+  --destination /path/to/private/backups/menso-copy.sqlite3
+```
+
+Specify each path option exactly once. Use an existing, canonical destination directory without symlinks, writable only by trusted users and on a filesystem that supports hard links. The command opens the source read-only and uses SQLite's backup API, including committed transactions still in the WAL. SQLite may use its normal WAL coordination files; the command does not write database records or checkpoint the source.
+
+The command stages a private standalone database, checks `PRAGMA integrity_check`, calculates SHA-256, then publishes it with mode `0600` without replacing any existing path, including a symlink. Success prints JSON with `path` and `sha256`; errors exit nonzero without printing database contents. **The copy includes the entire database, not just the active project, and is not encrypted by the command.** Keep it in private, encrypted storage. This command does not upload, schedule, or restore backups.
+
+#### Linux pilot: upload a verified backup
+
+On the future pilot EC2, use the SHA-256 from the successful local backup command. Supply the configured bucket and a new object key under the configured backup prefix:
+
+```sh
+.venv/bin/python -B deploy/linux/upload_backup.py \
+  --source /path/to/private/backups/menso-copy.sqlite3 \
+  --sha256 "$BACKUP_SHA256" --bucket "$BACKUP_BUCKET" --key "$BACKUP_KEY"
+```
+
+The command stages a private copy beside the original so that AWS CLI receives exactly the bytes that were hashed. Keep the directory private, encrypted, and writable by the upload process, with room for one extra copy. A digest mismatch stops before AWS CLI runs. The original is never changed or deleted.
+
+The command uses one `aws s3api put-object` in `eu-west-1` with `If-None-Match: *` and the Base64-encoded binary SHA-256 required by [AWS CLI `put-object`](https://docs.aws.amazon.com/cli/latest/reference/s3api/put-object.html). It does not list or read the bucket, use multipart upload, or retry a rejection. A key conflict returns an error, not success. The pilot uses the EC2 instance profile, not ambient credentials or profiles; it relies on the bucket's SSE-S3 default. [AWS CLI v2.17.34](https://github.com/aws/aws-cli/blob/2.17.34/CHANGELOG.rst#21734) is the minimum for the conditional option. Installing a supported AWS CLI v2 build in the ARM64 image and verifying the real upload and overwrite rejection are still pending.
+
+#### Linux pilot: run a backup job every four hours (example)
+
+[`deploy/linux/menso-backup.service`](deploy/linux/menso-backup.service) runs [`backup_job.py`](deploy/linux/backup_job.py) as `menso`. The [example timer](deploy/linux/menso-backup.timer) is scheduled for 00:00, 04:00, 08:00, 12:00, 16:00, and 20:00 UTC. There are no automatic retries or catch-up runs. Neither unit is installed or enabled by the application.
+
+Use the same `/var/lib/menso` data mount and database as `menso.service`, and create `/var/lib/menso/.menso-backups` **on the mounted encrypted volume only**, owned by `menso` with mode `0700`. Do not create it on the underlying root filesystem. Keep the underlying mount directory unwritable by `menso`; do not force or lazy-unmount the volume during jobs. Set `MENSO_DATA_UUID`, `MENSO_BACKUP_BUCKET`, and `MENSO_BACKUP_PREFIX` in root-managed `/etc/menso/pilot.env`. Use the bucket and prefix configured in CloudFormation, with no leading or trailing slash on the prefix.
+
+The job checks the volume and UUID before staging, creates a verified local copy, and passes its digest to a single upload under a new timestamped key. A failed stage exits nonzero and is logged as a service failure; it is not retried. The job cleans up only its own staging directory on success or handled failure. If the job is forcibly killed, inspect any leftover run directory before removing it. The job never deletes the live database. Real systemd and AWS integration must be tested separately before enabling the timer.
+
 ### Project and session settings
 
 - `--project-dir` is the client's working directory, not the directory containing the server code. MenSo looks for `.menso/config.json` with a `project` field first, then falls back to the Git root name.

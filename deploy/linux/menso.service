@@ -1,0 +1,14 @@
+[Unit]
+Description=MenSo authenticated loopback pilot (example)
+BindsTo=var-lib-menso.mount
+After=var-lib-menso.mount
+
+[Service]
+Type=simple
+User=menso
+Group=menso
+NoNewPrivileges=yes
+UMask=0077
+EnvironmentFile=/etc/menso/pilot.env
+ExecStartPre=/opt/menso/current/.venv/bin/python -B /opt/menso/current/deploy/linux/check_data_volume.py --mount /var/lib/menso --uuid ${MENSO_DATA_UUID} --database /var/lib/menso/memory.sqlite3
+ExecStart=/opt/menso/current/.venv/bin/python -B /opt/menso/current/mcp_server.py --project-dir /etc/menso/project --database /var/lib/menso/memory.sqlite3 --transport streamable-http --port 8000 --http-auth-verifier /etc/menso/http-verifier --http-bind-opencode-chat
