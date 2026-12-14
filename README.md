@@ -31,13 +31,29 @@ You can omit `--transport stdio`. In this mode, stdout is reserved for MCP.
   --database /path/to/memory.sqlite3
 ```
 
-Connect to `http://127.0.0.1:8000/mcp`, replacing `8000` if you choose a different port. The server binds only to `127.0.0.1`. **HTTP has no authentication and is not ready for network exposure. Do not expose it through a proxy or tunnel.**
+Connect to `http://127.0.0.1:8000/mcp`, replacing `8000` if you choose a different port. The server binds only to `127.0.0.1`. HTTP is unauthenticated by default.
+
+#### Opt in to a local Bearer token
+
+Add `--http-auth-verifier /path/to/private/http-verifier` once to the HTTP command above. The option takes a file path, **never the token**, and is not available in stdio mode. Generate one high-entropy token (for example, URL-safe encoding of 32 cryptographically random bytes). Keep the token in the client's private secret store and configure the client to send `Authorization: Bearer <token>` on every `/mcp` request. Do not put the token in Git, command arguments, or logs.
+
+The server file must be a regular, non-symlink file owned by the account running MenSo, with permissions exactly `0600`. Store only the SHA-256 digest of the token text (without the `Bearer ` prefix or a newline), as 64 hexadecimal characters with an optional final newline. An invalid file prevents startup. Authenticated mode suppresses runtime logging to avoid recording credentials, request bodies, or transport session IDs.
+
+To rotate, prepare a new private verifier file for a new token, atomically replace the old file, and restart MenSo. The running process continues to accept the old token until it stops; there is no hot revocation.
+
+**Keep this on loopback. Do not expose any HTTP mode through a proxy or tunnel.** The token itself does not separate client conversations or projects.
+
+#### Opt in to OpenCode chat-bound writes
+
+With `--transport streamable-http` and `--http-auth-verifier FILE`, add `--http-bind-opencode-chat`. MenSo uses the OpenCode chat ID in `ai.opencode/sessionID` request metadata for `mem_save` and `mem_session_summary`. If the metadata is missing or invalid, the write fails. A chat's internal ID is derived from the fixed project and the native chat ID, remains stable across restarts, and is separate from stdio session IDs. MenSo does not store or log the original ID from this metadata.
+
+This separates writes and summaries for chats of one operator, **not access between users**. `mem_search` and `mem_context` still read the shared project. The chat ID does not authenticate requests, grant permissions, or select a project. HTTP still does not expose session closure, editing, or history.
 
 ### Project and session settings
 
 - `--project-dir` is the client's working directory, not the directory containing the server code. MenSo looks for `.menso/config.json` with a `project` field first, then falls back to the Git root name.
 - `--database` selects the SQLite file. Its parent directory must already exist. MenSo creates the file on the first successful save if it does not exist.
-- One server process uses one MenSo session. A new MCP connection does not create a new MenSo session, and the server does not automatically distinguish client conversations. Start a separate process when you need a separate MenSo session.
+- By default one server process uses one MenSo session, even across MCP connections. The OpenCode chat binding above and the stdio conversation binding below are explicit opt-ins.
 
 The server exposes `mem_save(title, content)` (returns `id`), `mem_search(query)` (returns `observations`), and `mem_context()` (returns `sessions` and `observations`). The project, session ID, and database path are not tool arguments.
 
