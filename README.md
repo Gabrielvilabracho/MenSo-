@@ -95,6 +95,73 @@ Use the same `/var/lib/menso` data mount and database as `menso.service`, and cr
 
 The job checks the volume and UUID before staging, creates a verified local copy, and passes its digest to a single upload under a new timestamped key. A failed stage exits nonzero and is logged as a service failure; it is not retried. The job cleans up only its own staging directory on success or handled failure. If the job is forcibly killed, inspect any leftover run directory before removing it. The job never deletes the live database. Real systemd and AWS integration must be tested separately before enabling the timer.
 
+#### AWS pilot network template (not deployed)
+
+[`deploy/aws/pilot-network.json`](deploy/aws/pilot-network.json) defines only the private IPv4 network for `eu-west-1`. It does not create an instance, AMI, disk, bucket, IAM role, or tunnel document.
+
+| Required parameter | What to confirm before deployment |
+|---|---|
+| `VpcCidr`, `SubnetCidr` | Approved IPv4 ranges; the subnet must fit inside the VPC range. |
+| `AvailabilityZone` | Availability Zone name in `eu-west-1` for the target account. |
+| `S3PrefixListId` | ID of the AWS-managed `com.amazonaws.eu-west-1.s3` prefix list, not a custom list. |
+| `BackupBucketName`, `BackupPrefix` | Approved private backup bucket in `eu-west-1` and its object key prefix, without leading or trailing slash. |
+
+Use the outputs `VpcId`, `PrivateSubnetId`, `PilotInstanceSecurityGroupId`, and `AvailabilityZone` when preparing the separate EC2 template. Use the private subnet and the pilot security group without adding a public address or extra security groups. The route table has only the VPC-local route and the S3 route supplied by the gateway endpoint. Systems Manager uses the `ssm` and `ssmmessages` interface endpoints with private DNS.
+
+The EC2 security group allows outbound HTTPS only to the interface endpoint group and the supplied S3 prefix list. The separate endpoint ingress rule avoids a circular dependency. The endpoint group's explicit loopback-only egress rule suppresses AWS's default allow-all egress; responses to allowed connections are stateful. The S3 endpoint policy allows only `PutObject` over HTTPS beneath the approved backup prefix. It does not grant IAM permissions, provide restore access, or replace the future bucket policy for encryption and conditional writes. The AMI is prepared outside this network.
+
+Run local checks with `.venv/bin/python -B -m unittest discover -s tests -p test_pilot_network.py -v` and, when installed, `cfn-lint -r eu-west-1 -t deploy/aws/pilot-network.json`. These checks do not verify account-specific parameters, endpoint connectivity, or effective permissions in AWS.
+
+#### AWS pilot backup bucket template (not deployed)
+
+[`deploy/aws/pilot-backups.json`](deploy/aws/pilot-backups.json) defines the backup bucket and bucket policy for `eu-west-1`. It blocks public access, requires HTTPS, and defaults to SSE-S3 (`AES256`). It creates no KMS key; the future writer should use the bucket default and have no KMS permissions for uploads. Both the bucket and its policy are retained on stack deletion or replacement. The 14-day lifecycle rule stays active on a retained bucket and expires objects only under `BackupPrefix/`; this pilot does not enable versioning or Object Lock. Lifecycle expiration is not an exact deletion deadline.
+
+Use the same `BackupBucketName` and `BackupPrefix` as the network template. Supply `S3EndpointId` from the physical ID of the network stack's `S3Endpoint` resource. `BackupWriterRoleArn` is the future EC2 profile's IAM role ARN, and `BackupRestoreRoleArn` is the distinct IAM role used from the restore environment. Both roles must exist before creating the bucket policy; do not supply STS session ARNs. Keep each role's identity policy scoped to its job.
+
+The writer can send a single HTTPS `PutObject` under `BackupPrefix/`, through the supplied endpoint, with `If-None-Match: *`. The bucket policy rejects missing or different conditional headers; S3 rejects a conditional write if the key already has a current object. Use new keys for new copies; the conditional check does not reserve expired keys. The writer cannot read, list, or delete backups. The restore role reads a selected key under the prefix without write, list, or delete access. Pass known keys to the restore environment and do not use the EC2's write-only endpoint for recovery.
+
+The local checks are `.venv/bin/python -B -m unittest discover -s tests -p 'test_pilot_backup*.py' -v` and, when available, `cfn-lint -r eu-west-1 -t deploy/aws/pilot-backups.json`. Effective permissions, a rejected overwrite, and a restore from a separate environment still need testing in AWS. This template does not run or schedule backups.
+
+#### AWS pilot compute template (not deployed)
+
+[`deploy/aws/pilot-compute.json`](deploy/aws/pilot-compute.json) defines one EC2 instance and its separate encrypted `gp3` data volume for `eu-west-1`. It does not create the network, AMI, instance profile, or tunnel configuration.
+
+| Required parameter | Source |
+|---|---|
+| `PilotAmiId` | Future approved EBS-backed Ubuntu 24.04 ARM64 image in `eu-west-1`, with MenSo and its backup timer disabled. Confirm the image architecture, root device, and that its block mapping leaves `/dev/sdf` free. |
+| `ArmInstanceType` | Approved ARM64 size: `t4g.micro`, `t4g.small`, or `t4g.medium`. Confirm availability and AMI compatibility before launch. |
+| `InstanceProfileName` | Existing approved EC2 instance profile name, not a role ARN. |
+| `PrivateSubnetId`, `PilotInstanceSecurityGroupId`, `AvailabilityZone` | Matching outputs from the same pilot network stack. Use its IPv4-only subnet and do not attach extra security groups. |
+| `DataVolumeSizeGiB` | Approved data volume capacity in whole GiB. |
+
+The launch template requires IMDSv2 and requests no SSH key, public IPv4 address, IPv6 address, or user data. The instance uses the AMI's root mapping. The data volume is attached separately in the instance's actual Availability Zone; CloudFormation retains the data volume on stack deletion or volume replacement. Retention does not guarantee that the disk will be reattached automatically during instance replacement or reused by a new stack.
+
+Record the `PilotInstanceId`, `PilotDataVolumeId`, and `AvailabilityZone` outputs. In a separate provisioning step, identify the attached disk by its EBS volume ID rather than assuming Linux exposes it as `/dev/sdf`. Inspect it before deciding whether it needs formatting, mount the expected filesystem at `/var/lib/menso`, and configure and check its filesystem UUID before enabling MenSo. Stop the service and unmount the data filesystem before any planned detach or replacement. The template does not format or mount disks or start MenSo.
+
+Run local checks with `.venv/bin/python -B -m unittest discover -s tests -p test_pilot_compute.py -v` and, when available, `cfn-lint -r eu-west-1 -t deploy/aws/pilot-compute.json`. AWS-side AMI compatibility, Availability Zone offerings, attachment, and runtime verification remain separate checks.
+
+#### AWS pilot instance role template (not deployed)
+
+[`deploy/aws/pilot-instance-role.json`](deploy/aws/pilot-instance-role.json) defines one role trusted by EC2 and one instance profile containing only that role. The shared permissions are approved only for the synthetic-data pilot: SSM Agent and the backup job use the same credentials, not isolated identities. The template creates no operator, administrator, or restore role.
+
+Use the stack in `eu-west-1` with SSM Agent 3.3.40.0 or later. The policy grants `ssm:UpdateInstanceInformation` for the node heartbeat and the four `ssmmessages` channel operations. The heartbeat is scoped to EC2 instance ARNs in the stack's account and Region (the instance ID does not exist when wiring the profile). `OpenDataChannel` is scoped to account and Region session ARNs; the session ID is assigned at runtime. The other three channel operations require `Resource: "*"` because the [Amazon Message Gateway Service authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonmessagegatewayservice.html) lists no resource type for them. All agent operations require the stack's Region and the matching private VPC endpoint: `SsmEndpointId` for the heartbeat and `SsmMessagesEndpointId` for the channels. This is not the hybrid registration or State Manager policy; it grants no legacy `ec2messages`, session initiation, Run Command submission, or document modification permissions. See [SSM Agent messaging and heartbeat](https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-setting-up-messageAPIs.html).
+
+The only S3 grant is HTTPS `PutObject` to `BackupBucketName/BackupPrefix/` through `S3EndpointId`, with `If-None-Match: *`. It grants no read, list, delete, artifact access, or permission to assume another role. Keep profile assignment restricted to the pilot instance and do not attach broader policies.
+
+**Stack wiring:** Start with the network template using the approved bucket name and prefix; the bucket need not exist yet. Pass those same values to the role stack. From the network stack's resource list, pass the physical IDs of `SsmEndpoint`, `SsmMessagesEndpoint`, and `S3Endpoint` as `SsmEndpointId`, `SsmMessagesEndpointId`, and `S3EndpointId`, respectively. Pass the role stack's `BackupWriterRoleArn` output to the backup bucket stack, which also needs an independently approved restore-role ARN. Pass `InstanceProfileName` to the compute stack along with the network outputs once the AMI and required resources are ready.
+
+Run local checks with `.venv/bin/python -B -m unittest discover -s tests -p test_pilot_instance_role.py -v` and, when available, `cfn-lint -r eu-west-1 -t deploy/aws/pilot-instance-role.json`. Still verify in AWS that the intended EC2 registers and opens agent channels with only these grants, and that only a conditional write through the specified endpoint succeeds; exercise denied read, list, delete, operator, and role-assumption requests separately.
+
+#### AWS pilot tunnel template (not deployed)
+
+[`deploy/aws/pilot-tunnel.json`](deploy/aws/pilot-tunnel.json) defines a Session Manager `Port` document and a separate, least-privilege operator role for `eu-west-1`. Use `PilotInstanceId` from the compute stack and the exact `OperatorPrincipalArn` of one approved IAM user or dedicated IAM role; do not use a shared principal. The instance keeps its separate EC2 profile. The template outputs `TunnelDocumentName` and `TunnelOperatorRoleArn`.
+
+The document fixes the destination to port `8000` on the same instance and exposes only `localPortNumber` (default `8000`). The operator must explicitly select `TunnelDocumentName`. The instance grant requires `ssm:SessionDocumentAccessCheck` to be true and the role grants `StartSession` on only this document, not the [default shell document](https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-sessiondocumentaccesscheck.html) selected when the name is omitted. No shell, SSH, remote-host forwarding, Run Command, document editing, resume, or EC2 administration is granted. Opening the data channel and terminating a session require [the AWS-supplied owner and target tags](https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-restrict-access-examples.html#restrict-access-example-user-sessions) to match the caller's `aws:userid` and the pilot instance. For assumed roles, ownership is based on role ID and role session name; do not share that identity or reuse its session names across operators.
+
+The tunnel does not replace MenSo authentication: the pilot still requires Bearer on `/mcp`, with the secret provisioned separately. No account access or tunnel has been enabled by this template in the repository.
+
+Run local checks with `.venv/bin/python -B -m unittest discover -s tests -p test_pilot_tunnel.py -v` and, when available, `cfn-lint -r eu-west-1 -t deploy/aws/pilot-tunnel.json`. These are static checks, not effective AWS authorization. Before enabling pilot access, verify that the approved role can start and terminate its own tunnel, and that omitting the document, targeting another node, selecting a different document, supplying `portNumber` or `host`, or accessing someone else's session fails. Confirm the tunnel reaches only MenSo's loopback listener and that `/mcp` still rejects requests without a valid Bearer token.
+
 ### Project and session settings
 
 - `--project-dir` is the client's working directory, not the directory containing the server code. MenSo looks for `.menso/config.json` with a `project` field first, then falls back to the Git root name.
@@ -327,4 +394,4 @@ The integration tests launch real MCP clients and servers over stdio and loopbac
 .venv/bin/python -B -m unittest discover -s tests -v
 ```
 
-No cloud infrastructure, authentication, web interface, or database synchronization is included.
+No cloud resources are deployed by MenSo. No web interface or database synchronization is included.

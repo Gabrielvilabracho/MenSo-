@@ -1,0 +1,97 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "MenSo private ARM64 pilot instance and retained data volume for eu-west-1.",
+  "Parameters": {
+    "PilotAmiId": {
+      "Type": "AWS::EC2::Image::Id",
+      "Description": "Approved EBS-backed Ubuntu 24.04 ARM64 pilot AMI in eu-west-1. MenSo must not be enabled in the image."
+    },
+    "ArmInstanceType": {
+      "Type": "String",
+      "AllowedValues": ["t4g.micro", "t4g.small", "t4g.medium"],
+      "Description": "Approved ARM64 T4g size offered in the selected Availability Zone."
+    },
+    "InstanceProfileName": {
+      "Type": "String",
+      "MinLength": 1,
+      "Description": "Name of the approved EC2 instance profile, not a role name or ARN."
+    },
+    "PrivateSubnetId": {
+      "Type": "AWS::EC2::Subnet::Id",
+      "Description": "PrivateSubnetId output from the pilot network stack."
+    },
+    "PilotInstanceSecurityGroupId": {
+      "Type": "AWS::EC2::SecurityGroup::Id",
+      "Description": "PilotInstanceSecurityGroupId output from the same pilot network stack."
+    },
+    "AvailabilityZone": {
+      "Type": "String",
+      "AllowedPattern": "^eu-west-1[a-z]$",
+      "Description": "AvailabilityZone output from the same pilot network stack."
+    },
+    "DataVolumeSizeGiB": {
+      "Type": "Number",
+      "MinValue": 1,
+      "Description": "Approved size in whole GiB for the separate gp3 data volume."
+    }
+  },
+  "Resources": {
+    "PilotLaunchTemplate": {
+      "Type": "AWS::EC2::LaunchTemplate",
+      "Properties": {
+        "LaunchTemplateData": {
+          "ImageId": { "Ref": "PilotAmiId" },
+          "InstanceType": { "Ref": "ArmInstanceType" },
+          "IamInstanceProfile": { "Name": { "Ref": "InstanceProfileName" } },
+          "NetworkInterfaces": [{
+            "DeviceIndex": 0,
+            "AssociatePublicIpAddress": false,
+            "DeleteOnTermination": true,
+            "SubnetId": { "Ref": "PrivateSubnetId" },
+            "Groups": [{ "Ref": "PilotInstanceSecurityGroupId" }]
+          }],
+          "MetadataOptions": {
+            "HttpEndpoint": "enabled",
+            "HttpTokens": "required",
+            "HttpPutResponseHopLimit": 1,
+            "HttpProtocolIpv6": "disabled"
+          }
+        }
+      }
+    },
+    "PilotInstance": {
+      "Type": "AWS::EC2::Instance",
+      "Properties": {
+        "AvailabilityZone": { "Ref": "AvailabilityZone" },
+        "LaunchTemplate": {
+          "LaunchTemplateId": { "Ref": "PilotLaunchTemplate" },
+          "Version": { "Fn::GetAtt": ["PilotLaunchTemplate", "LatestVersionNumber"] }
+        }
+      }
+    },
+    "PilotDataVolume": {
+      "Type": "AWS::EC2::Volume",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "AvailabilityZone": { "Fn::GetAtt": ["PilotInstance", "AvailabilityZone"] },
+        "Encrypted": true,
+        "VolumeType": "gp3",
+        "Size": { "Ref": "DataVolumeSizeGiB" }
+      }
+    },
+    "PilotDataVolumeAttachment": {
+      "Type": "AWS::EC2::VolumeAttachment",
+      "Properties": {
+        "Device": "/dev/sdf",
+        "InstanceId": { "Ref": "PilotInstance" },
+        "VolumeId": { "Ref": "PilotDataVolume" }
+      }
+    }
+  },
+  "Outputs": {
+    "PilotInstanceId": { "Value": { "Ref": "PilotInstance" } },
+    "PilotDataVolumeId": { "Value": { "Ref": "PilotDataVolume" } },
+    "AvailabilityZone": { "Value": { "Fn::GetAtt": ["PilotInstance", "AvailabilityZone"] } }
+  }
+}

@@ -1,0 +1,154 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "MenSo private IPv4 pilot network for eu-west-1. No compute or storage resources.",
+  "Parameters": {
+    "VpcCidr": {
+      "Type": "String",
+      "Description": "Approved IPv4 CIDR for the new VPC."
+    },
+    "SubnetCidr": {
+      "Type": "String",
+      "Description": "Approved private IPv4 subnet CIDR inside VpcCidr."
+    },
+    "AvailabilityZone": {
+      "Type": "String",
+      "Description": "Account-specific Availability Zone name in eu-west-1.",
+      "AllowedPattern": "^eu-west-1[a-z]$"
+    },
+    "S3PrefixListId": {
+      "Type": "String",
+      "Description": "ID of the AWS-managed com.amazonaws.eu-west-1.s3 prefix list; verify the service name before deployment.",
+      "AllowedPattern": "^pl-[0-9a-f]+$"
+    },
+    "BackupBucketName": {
+      "Type": "String",
+      "Description": "Approved private backup bucket name in eu-west-1; not created by this template.",
+      "AllowedPattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    },
+    "BackupPrefix": {
+      "Type": "String",
+      "Description": "Backup key prefix without leading or trailing slash, for example pilot/daily.",
+      "AllowedPattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$"
+    }
+  },
+  "Resources": {
+    "Vpc": {
+      "Type": "AWS::EC2::VPC",
+      "Properties": {
+        "CidrBlock": { "Ref": "VpcCidr" },
+        "EnableDnsSupport": true,
+        "EnableDnsHostnames": true
+      }
+    },
+    "PrivateSubnet": {
+      "Type": "AWS::EC2::Subnet",
+      "Properties": {
+        "VpcId": { "Ref": "Vpc" },
+        "CidrBlock": { "Ref": "SubnetCidr" },
+        "AvailabilityZone": { "Ref": "AvailabilityZone" },
+        "MapPublicIpOnLaunch": false,
+        "AssignIpv6AddressOnCreation": false
+      }
+    },
+    "PrivateRouteTable": {
+      "Type": "AWS::EC2::RouteTable",
+      "Properties": { "VpcId": { "Ref": "Vpc" } }
+    },
+    "PrivateSubnetRoutes": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Properties": {
+        "SubnetId": { "Ref": "PrivateSubnet" },
+        "RouteTableId": { "Ref": "PrivateRouteTable" }
+      }
+    },
+    "InterfaceEndpointSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "Pilot interface endpoints; suppress default egress with a loopback-only rule.",
+        "VpcId": { "Ref": "Vpc" },
+        "SecurityGroupEgress": [{ "IpProtocol": "-1", "CidrIp": "127.0.0.1/32" }]
+      }
+    },
+    "PilotInstanceSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "Pilot instance; no inbound rules, HTTPS to SSM and regional S3 only.",
+        "VpcId": { "Ref": "Vpc" },
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443,
+            "DestinationSecurityGroupId": { "Ref": "InterfaceEndpointSecurityGroup" }
+          },
+          {
+            "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443,
+            "DestinationPrefixListId": { "Ref": "S3PrefixListId" }
+          }
+        ]
+      }
+    },
+    "InterfaceEndpointIngress": {
+      "Type": "AWS::EC2::SecurityGroupIngress",
+      "Properties": {
+        "GroupId": { "Ref": "InterfaceEndpointSecurityGroup" },
+        "SourceSecurityGroupId": { "Ref": "PilotInstanceSecurityGroup" },
+        "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443
+      }
+    },
+    "SsmEndpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "VpcId": { "Ref": "Vpc" },
+        "VpcEndpointType": "Interface",
+        "IpAddressType": "ipv4",
+        "ServiceName": { "Fn::Sub": "com.amazonaws.${AWS::Region}.ssm" },
+        "PrivateDnsEnabled": true,
+        "SubnetIds": [{ "Ref": "PrivateSubnet" }],
+        "SecurityGroupIds": [{ "Ref": "InterfaceEndpointSecurityGroup" }]
+      }
+    },
+    "SsmMessagesEndpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "VpcId": { "Ref": "Vpc" },
+        "VpcEndpointType": "Interface",
+        "IpAddressType": "ipv4",
+        "ServiceName": { "Fn::Sub": "com.amazonaws.${AWS::Region}.ssmmessages" },
+        "PrivateDnsEnabled": true,
+        "SubnetIds": [{ "Ref": "PrivateSubnet" }],
+        "SecurityGroupIds": [{ "Ref": "InterfaceEndpointSecurityGroup" }]
+      }
+    },
+    "S3Endpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "VpcId": { "Ref": "Vpc" },
+        "VpcEndpointType": "Gateway",
+        "IpAddressType": "ipv4",
+        "ServiceName": { "Fn::Sub": "com.amazonaws.${AWS::Region}.s3" },
+        "RouteTableIds": [{ "Ref": "PrivateRouteTable" }],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "s3:PutObject",
+            "Resource": { "Fn::Sub": "arn:${AWS::Partition}:s3:::${BackupBucketName}/${BackupPrefix}/*" },
+            "Condition": { "Bool": { "aws:SecureTransport": "true" } }
+          }]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "VpcId": { "Description": "Pilot VPC identifier.", "Value": { "Ref": "Vpc" } },
+    "PrivateSubnetId": { "Description": "Subnet for the future EC2 instance.", "Value": { "Ref": "PrivateSubnet" } },
+    "PilotInstanceSecurityGroupId": {
+      "Description": "Use as the sole security group for the future EC2 instance.",
+      "Value": { "Ref": "PilotInstanceSecurityGroup" }
+    },
+    "AvailabilityZone": {
+      "Description": "Availability Zone of the subnet and future data volume.",
+      "Value": { "Ref": "AvailabilityZone" }
+    }
+  }
+}
