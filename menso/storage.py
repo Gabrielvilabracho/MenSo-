@@ -566,7 +566,7 @@ class SQLiteStorage:
                     self._assign_observation_uuid(db, observation_id, portable_uuid=identity)
         return {"inserted": len(pending), "skipped": len(memories) - len(pending)}
 
-    def search(self, project: str, query: str) -> list[dict[str, int | str]]:
+    def search(self, project: str, query: str, *, guarded: bool = False) -> list[dict[str, int | str]]:
         if not self._database_path.exists():
             return []
 
@@ -591,8 +591,63 @@ class SQLiteStorage:
             """
             parameters = (project, query, query)
 
-        with self._open_read_only() as db:
+        opener = self._open_history_read_only if guarded else self._open_read_only
+        with opener() as db:
             return [dict(row) for row in db.execute(sql, parameters)]
+
+    def tui_rows(self, project: str, view: str, key: str | int | None = None) -> list[dict]:
+        """Read a terminal view from a project-scoped, sidecar-safe snapshot."""
+        if not self._database_path.exists():
+            return []
+        with self._open_history_read_only() as db:
+            db.execute("BEGIN")
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            can_close = any(row[1] == "ended_at" for row in db.execute("PRAGMA table_info(sessions)"))
+            active = "s.ended_at IS NULL" if can_close else "0"
+            visible = ("AND NOT EXISTS (SELECT 1 FROM prompt_only_sessions p WHERE p.session_id = s.id)"
+                       if "prompt_only_sessions" in tables else "")
+            if view == "dashboard":
+                sources = {
+                    "sessions": f"FROM sessions s WHERE s.project = ? {visible}",
+                    "memories": "FROM observations o JOIN sessions s ON s.id = o.session_id WHERE s.project = ?",
+                    "prompts": "FROM user_prompts p JOIN sessions s ON s.id = p.session_id WHERE s.project = ?",
+                }
+                return [{name: db.execute("SELECT count(*) " + source, (project,)).fetchone()[0]
+                         if name != "prompts" or "user_prompts" in tables else 0
+                         for name, source in sources.items()}]
+            if view == "sessions":
+                return [dict(row) for row in db.execute(f"""
+                    SELECT s.id, s.started_at, s.summary, {active} AS active
+                    FROM sessions s WHERE s.project = ? {visible}
+                    ORDER BY active DESC, s.started_at DESC, s.id DESC
+                """, (project,))]
+            select = f"""
+                SELECT o.id, o.title, o.content, o.created_at, {active} AS active
+                FROM observations o JOIN sessions s ON s.id = o.session_id
+                WHERE s.project = ?
+            """
+            if view == "session":
+                allowed = db.execute(f"SELECT 1 FROM sessions s WHERE s.project = ? AND s.id = ? {visible}",
+                                     (project, key)).fetchone()
+                if not allowed:
+                    return []
+                query = select + " AND s.id = ? ORDER BY o.created_at, o.id"
+                return [dict(row) for row in db.execute(query, (project, key))]
+            if view == "timeline":
+                anchor = db.execute(select + " AND o.id = ?", (project, key)).fetchone()
+                if anchor is None:
+                    return []
+                values = (project, anchor["created_at"], anchor["id"])
+                before = db.execute(select + " AND (o.created_at, o.id) < (?, ?) "
+                                    "ORDER BY o.created_at DESC, o.id DESC LIMIT 10", values).fetchall()
+                after = db.execute(select + " AND (o.created_at, o.id) > (?, ?) "
+                                   "ORDER BY o.created_at, o.id LIMIT 10", values).fetchall()
+                return [dict(row) for row in (*reversed(before), anchor, *after)]
+            if view == "recent":
+                return [dict(row) for row in db.execute(
+                    select + " ORDER BY active DESC, o.created_at DESC, o.id DESC", (project,)
+                )]
+            raise ValueError(f"Unknown terminal view: {view}")
 
     def observation_history(
         self, project: str, observation_id: int, before_version_id: int | None,
