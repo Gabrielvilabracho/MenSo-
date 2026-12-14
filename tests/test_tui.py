@@ -1,4 +1,6 @@
 import curses
+import base64
+import io
 import json
 import os
 import sqlite3
@@ -71,19 +73,106 @@ class TuiTests(unittest.TestCase):
         store = MemoryStore(self.paths[database], SessionContext(project, f"seed-{project}"))
         return store.mem_save(title, content)
 
-    def run_tui(self, *keys, size=(24, 100), screen_type=ScriptedScreen):
+    def run_tui(self, *keys, size=(24, 100), screen_type=ScriptedScreen, dashboard=False):
         screen = screen_type((*keys, ord("q")), size)
         with patch("menso.tui.Path.cwd", return_value=self.subdir), \
                 patch("sys.stdin.isatty", return_value=True), \
                 patch("sys.stdout.isatty", return_value=True), \
                 patch("menso.session.uuid4", side_effect=AssertionError("Generated a session ID")), \
-                patch("curses.wrapper", side_effect=lambda run, *args: run(screen, *args)):
+                patch("curses.wrapper", side_effect=lambda run, *args: run(screen, *args, dashboard=dashboard)):
             self.assertEqual(tui.main(), 0)
         return screen.frames
 
-    def test_startup_and_switch_show_only_the_selected_projects_titles(self):
+    def test_dashboard_scopes_stats_and_opens_recents(self):
+        self.local_project("alpha")
+        self.write_projects({"alpha": self.paths["alpha"], "beta": self.paths["alpha"]})
+        self.save("alpha", "alpha", "Alpha title", "Visible preview")
+        self.save("alpha", "beta", "Foreign title", "Foreign preview")
+        home, recent = self.run_tui(ord("\n"), dashboard=True)
+        self.assertIn("MenSo | Dashboard", home)
+        self.assertIn("Sessions: 1", home)
+        self.assertIn("Memories: 1", home)
+        self.assertIn("Alpha title", recent)
+        self.assertIn("Visible preview", recent)
+        self.assertNotIn("Foreign", home + recent)
+
+    def test_compact_dashboard_keeps_stats_visible_during_navigation(self):
         self.local_project("alpha")
         self.save("alpha", "alpha", "Alpha title")
+        frames = self.run_tui(ord("j"), ord("j"), ord("k"), size=(6, 100), dashboard=True)
+        self.assertTrue(all("Memories: 1" in frame for frame in frames))
+        self.assertIn("> Sessions", frames[2])
+
+    def test_session_detail_does_not_render_summary_from_stale_selection(self):
+        self.local_project("alpha")
+        self.write_projects({"alpha": self.paths["alpha"], "beta": self.paths["alpha"]})
+        store = MemoryStore(self.paths["alpha"], SessionContext("alpha", "owned"))
+        store.mem_session_summary("STALE SESSION SUMMARY")
+        original = tui._read_view
+
+        def reassign(project, database, view, key=None):
+            if view == "session":
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute("UPDATE sessions SET project = ? WHERE id = ?", ("beta", key))
+            return original(project, database, view, key)
+
+        with patch.object(tui, "_read_view", side_effect=reassign):
+            frames = self.run_tui(ord("v"), ord("\n"), dashboard=True)
+        self.assertIn("STALE SESSION SUMMARY", frames[1])
+        self.assertIn("Session detail", frames[2])
+        self.assertNotIn("STALE SESSION SUMMARY", frames[2])
+
+    def test_session_and_timeline_navigation_never_shows_foreign_project(self):
+        self.local_project("alpha")
+        self.write_projects({"alpha": self.paths["alpha"], "beta": self.paths["alpha"]})
+        self.save("alpha", "alpha", "Alpha first")
+        self.save("alpha", "alpha", "Alpha second")
+        self.save("alpha", "beta", "Foreign")
+        frames = self.run_tui(ord("v"), ord("\n"), ord("t"), 27, dashboard=True)
+        self.assertIn("Sessions", frames[1])
+        self.assertIn("[active]", frames[1])
+        self.assertIn("Session detail", frames[2])
+        self.assertIn("Alpha second", frames[2])
+        self.assertIn("Timeline", frames[3])
+        self.assertIn("Alpha first", frames[3])
+        self.assertEqual(frames[4], frames[2])
+        self.assertNotIn("Foreign", "\n".join(frames))
+
+    def test_copy_only_after_explicit_key_and_from_selected_project(self):
+        self.local_project("alpha")
+        self.save("alpha", "alpha", "Alpha", "Only this body")
+        with patch("menso.tui._copy_clipboard", return_value=True, create=True) as copy:
+            frames = self.run_tui(ord("\n"), ord("c"), dashboard=True)
+        copy.assert_called_once_with("Only this body")
+        self.assertIn("Copy sent to terminal.", frames[-1])
+
+    def test_clipboard_request_encodes_control_characters_instead_of_emitting_them(self):
+        body = "Fixture\x1b]52;c;unexpected\x07"
+        stream = io.StringIO()
+        with patch.object(stream, "isatty", return_value=True), patch("sys.stdout", stream):
+            self.assertTrue(tui._copy_clipboard(body))
+        self.assertEqual(stream.getvalue(), "\x1b]52;c;" + base64.b64encode(body.encode()).decode() + "\x07")
+
+    def test_timeline_and_copy_recheck_stale_rows_against_active_project(self):
+        self.local_project("alpha")
+        foreign = self.save("alpha", "beta", "Foreign title", "FOREIGN-ONLY")
+        original = tui._read_view
+
+        def fake(project, database, view, key=None):
+            if view == "recent":
+                return [{"id": foreign, "title": "Stale result"}]
+            return original(project, database, view, key)
+
+        with patch.object(tui, "_read_view", side_effect=fake), patch.object(tui, "_copy_clipboard") as copy:
+            frames = self.run_tui(ord("\n"), ord("c"), ord("t"), dashboard=True)
+        copy.assert_not_called()
+        self.assertIn("Could not copy memory.", frames[-2])
+        self.assertIn("No timeline memories.", frames[-1])
+        self.assertNotIn("FOREIGN-ONLY", "\n".join(frames))
+
+    def test_startup_and_switch_show_only_the_selected_projects_titles(self):
+        self.local_project("alpha")
+        self.save("alpha", "alpha", "Alpha title", "Alpha private preview")
         self.save("beta", "beta", "Beta title")
         self.save("beta", "not-enabled", "Foreign title")
         before = {path: path.read_bytes() for path in self.paths.values()}
@@ -99,7 +188,7 @@ class TuiTests(unittest.TestCase):
         self.assertNotIn("not-enabled", moved)
         self.assertIn("Project: beta", switched)
         self.assertIn("Beta title", switched)
-        for hidden in ("Alpha title", "Foreign title", "Content not shown"):
+        for hidden in ("Alpha title", "Foreign title", "Alpha private preview"):
             self.assertNotIn(hidden, switched)
         self.assertEqual({path: path.read_bytes() for path in self.paths.values()}, before)
 
@@ -107,13 +196,13 @@ class TuiTests(unittest.TestCase):
         self.local_project("beta")
         self.save("beta", "beta", "Beta title")
         self.save("alpha", "alpha", "Alpha title")
-        with patch.object(MemoryStore, "mem_context", autospec=True,
-                          side_effect=MemoryStore.mem_context) as read:
+        with patch.object(tui, "_read_view", wraps=tui._read_view) as read:
             start, _, moved, cancelled = self.run_tui(ord("p"), curses.KEY_UP, 27)
         self.assertIn("> alpha", moved)
         self.assertEqual(cancelled, start)
         self.assertIn("Beta title", cancelled)
         self.assertEqual(read.call_count, 1)
+        self.assertEqual(read.call_args.args[0], "beta")
 
     def test_startup_without_selection_opens_selector_without_opening_a_database(self):
         self.local_project("not-enabled")
@@ -254,7 +343,7 @@ class TuiTests(unittest.TestCase):
         self.assertIn("ALPHA-PRIVATE", frames[2])
         self.assertIn("> Beta newer", frames[-2])
         self.assertIn("BETA-PRIVATE", frames[-1])
-        self.assertTrue(all("ALPHA-PRIVATE" not in frame for frame in frames[3:]))
+        self.assertTrue(all("ALPHA-PRIVATE" not in frame for frame in frames[-2:]))
         self.assertEqual(shared.read_bytes(), before)
 
     def test_detail_preserves_unicode_spaces(self):
@@ -286,7 +375,7 @@ class TuiTests(unittest.TestCase):
         foreign_id = self.save("alpha", "foreign", "Foreign title", "FOREIGN-ONLY")
         before = self.paths["alpha"].read_bytes()
 
-        with patch.object(tui, "_read_recent", return_value=[(foreign_id, "Stale title")]):
+        with patch.object(tui, "_read_view", return_value=[{"id": foreign_id, "title": "Stale title"}]):
             recent, detail, returned = self.run_tui(ord("\n"), 27)
 
         self.assertIn("Memory is no longer available.", detail)
@@ -306,12 +395,11 @@ class TuiTests(unittest.TestCase):
         expected = [row["title"] for row in store.mem_search(query)]
         before = shared.read_bytes()
 
-        with patch.object(MemoryStore, "mem_search", autospec=True,
-                          side_effect=MemoryStore.mem_search) as search:
+        with patch.object(tui, "_read_search", wraps=tui._read_search) as search:
             results = self.run_tui(ord("/"), *map(ord, query), ord("\n"))[-1]
 
         self.assertEqual(search.call_count, 1)
-        self.assertEqual(search.call_args.args[1], query)
+        self.assertEqual(search.call_args.args[2], query)
         self.assertIn("Project: alpha", results)
         self.assertIn(f"Query: {query}", results)
         rows = [line[2:] for line in results.splitlines() if line.startswith(("> ", "  "))]
@@ -322,7 +410,7 @@ class TuiTests(unittest.TestCase):
 
     def test_cancel_and_blank_search_do_not_call_service(self):
         self.local_project("alpha")
-        with patch.object(MemoryStore, "mem_search", side_effect=AssertionError("Searched")):
+        with patch.object(tui, "_read_search", side_effect=AssertionError("Searched")):
             start, prompt, after_empty, _, _, after_spaces, _, _, cancelled = self.run_tui(
                 ord("/"), ord("\n"), ord(" "), ord(" "), curses.KEY_ENTER, ord("p"), ord("q"), 27,
             )

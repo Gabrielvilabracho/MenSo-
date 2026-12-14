@@ -1,5 +1,6 @@
-"""Browse recent MenSo memories in a local, read-only terminal UI."""
+"""Explore MenSo memories in a local, project-scoped, read-only terminal UI."""
 
+import base64
 import codecs
 import curses
 import sqlite3
@@ -11,28 +12,47 @@ from pathlib import Path
 
 from .service import MemoryStore
 from .session import SessionContext
+from .storage import SQLiteStorage
 from .tui_projects import TuiProjectsError, load_tui_projects
 
 
 _ENTER = (curses.KEY_ENTER, ord("\n"), ord("\r"))
 _READ_ERRORS = (sqlite3.Error, OSError, UnicodeError, RuntimeError)
+_UP = (curses.KEY_UP, ord("k"))
+_DOWN = (curses.KEY_DOWN, ord("j"))
+_BACK = (27, ord("q"))
+_SEARCH = (ord("/"), ord("s"))
+_MENU = ("Recent memories", "Search", "Sessions")
 
 
 @dataclass
-class _MemoryList:
-    items: list[tuple[int, str]] | None
+class _View:
+    kind: str
+    items: list[dict] | None = None
+    label: str = ""
+    detail: dict | None = None
     selected: int = 0
     top: int = 0
+    notice: str = ""
 
     def rows(self, visible: int) -> list[str]:
         if not self.items:
             return []
-        self.top = min(self.top, self.selected, max(0, len(self.items) - visible))
-        self.top = max(self.top, self.selected - visible + 1)
-        return [
-            f"{'> ' if index == self.selected else '  '}{title}"
-            for index, (_, title) in enumerate(self.items[self.top:self.top + visible], self.top)
-        ]
+        preview = visible >= 10 and self.kind != "timeline"
+        count = visible // 2 if preview else visible
+        self.top = min(self.top, self.selected, max(0, len(self.items) - count))
+        self.top = max(self.top, self.selected - count + 1)
+        rows = []
+        for index, item in enumerate(self.items[self.top:self.top + count], self.top):
+            title = item.get("title") or item.get("summary") or item["id"]
+            if self.kind == "sessions" and item["active"]:
+                title = f"{title} [active]"
+            rows.append(f"{'> ' if index == self.selected else '  '}{title}")
+            if preview:
+                body = " ".join(str(item.get("content") or item.get("started_at") or "").split())
+                badge = "[active] " if self.kind != "sessions" and item.get("active") else ""
+                rows.append(f"↳ {badge}{body}")
+        return rows
 
 
 def _project_store(project: str, database: Path) -> MemoryStore:
@@ -40,20 +60,31 @@ def _project_store(project: str, database: Path) -> MemoryStore:
     return MemoryStore(database, SessionContext(project, "menso-tui-read-only"))
 
 
-def _read_recent(project: str, database: Path) -> list[tuple[int, str]] | None:
+def _read_view(project: str, database: Path, view: str, key: str | int | None = None) -> list[dict] | None:
     try:
-        observations = _project_store(project, database).mem_context()["observations"]
-        return [(int(row["id"]), str(row["title"])) for row in observations]
-    except _READ_ERRORS:
-        return None
-
-
-def _read_search(project: str, database: Path, query: str) -> list[tuple[int, str]] | None:
-    try:
-        matches = _project_store(project, database).mem_search(query)
-        return [(int(row["id"]), str(row["title"])) for row in matches]
+        return SQLiteStorage(database).tui_rows(project, view, key)
     except _READ_ERRORS + (ValueError,):
         return None
+
+
+def _read_search(project: str, database: Path, query: str) -> list[dict] | None:
+    try:
+        return SQLiteStorage(database).search(project, query, guarded=True)
+    except _READ_ERRORS + (ValueError,):
+        return None
+
+
+def _copy_clipboard(body: str) -> bool:
+    """Request a clipboard copy on explicit user action; no shell or file writes."""
+    data = body.encode("utf-8")
+    if not data or len(data) > 74_994 or not sys.stdout.isatty() or "\0" in body:
+        return False
+    try:
+        sys.stdout.write("\x1b]52;c;" + base64.b64encode(data).decode("ascii") + "\x07")
+        sys.stdout.flush()
+    except OSError:
+        return False
+    return True
 
 
 def _wrap_line(text: str, columns: int) -> Iterator[str]:
@@ -76,7 +107,22 @@ def _wrap_line(text: str, columns: int) -> Iterator[str]:
     yield "".join(line)
 
 
-def _draw(screen, heading: str, rows: list[str], keys: str) -> None:
+def _palette() -> tuple[int, int, int]:
+    try:
+        if not curses.has_colors():
+            return (0, 0, 0)
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_YELLOW, -1)
+        return (curses.color_pair(1) | curses.A_BOLD,
+                curses.color_pair(2) | curses.A_BOLD, curses.color_pair(1) | curses.A_DIM)
+    except curses.error:
+        return (0, 0, 0)
+
+
+def _draw(screen, heading: str, rows: list[str], keys: str,
+          palette: tuple[int, int, int] = (0, 0, 0)) -> None:
     height, width = screen.getmaxyx()
     screen.erase()
     if height > 0 and width > 1:
@@ -85,46 +131,25 @@ def _draw(screen, heading: str, rows: list[str], keys: str) -> None:
             # The first wrapped line fits without writing the lower-right cell.
             safe = next(_wrap_line(text, width - 1))
             if safe:
-                screen.addstr(row, 0, safe)
+                style = palette[0] if row == 0 else (
+                    palette[2] if row == len(lines) - 1 or safe.startswith("↳ ") else
+                    palette[1] if safe.startswith("> ") else 0
+                )
+                if style:
+                    screen.addstr(row, 0, safe, style)
+                else:
+                    screen.addstr(row, 0, safe)
     screen.refresh()
 
 
-def _show_detail(screen, project: str, database: Path, observation_id: int) -> bool:
-    """Run the detail view. Return True if the user quits the application."""
+def _detail(project: str, database: Path, observation_id: int) -> _View:
     try:
         memory = _project_store(project, database).mem_get_observation(observation_id)
     except _READ_ERRORS + (ValueError,):
-        logical_lines = ["Could not read memory detail."]
-    else:
-        if memory is None:
-            logical_lines = ["Memory is no longer available."]
-        else:
-            body = str(memory["content"]).replace("\r\n", "\n").replace("\r", "\n")
-            logical_lines = [str(memory["title"]), f"Created: {memory['created_at']}", "", *body.split("\n")]
-
-    top = 0
-    previous_width = 0
-    wrapped: list[str] = []
-    while True:
-        height, width = screen.getmaxyx()
-        if width != previous_width:
-            wrapped = [
-                line for text in logical_lines for line in _wrap_line(text, max(2, width - 1))
-            ]
-            previous_width = width
-        visible = max(1, height - 2)
-        last_top = max(0, len(wrapped) - visible)
-        top = min(top, last_top)
-        _draw(screen, "Memory detail", wrapped[top:top + visible], "Up/Down Scroll | Esc Back | q Quit")
-        key = screen.getch()
-        if key in (ord("q"), -1):
-            return True
-        if key == 27:
-            return False
-        if key == curses.KEY_UP:
-            top = max(0, top - 1)
-        elif key == curses.KEY_DOWN:
-            top = min(last_top, top + 1)
+        return _View("detail", label="Could not read memory detail.")
+    if memory is None:
+        return _View("detail", label="Memory is no longer available.")
+    return _View("detail", detail=memory)
 
 
 def _search_keys(screen) -> Iterator[str | int]:
@@ -148,14 +173,14 @@ def _search_keys(screen) -> Iterator[str | int]:
             yield from decoder.decode(bytes((key,)))
 
 
-def _search_input(screen, project: str) -> str | None:
+def _search_input(screen, project: str, palette=(0, 0, 0)) -> str | None:
     """Return a nonblank query as typed, or None when cancelled."""
     draft = ""
     keys = _search_keys(screen)
     while True:
         height, width = screen.getmaxyx()
         lines = list(_wrap_line(f"Query: {draft}", max(2, width - 1)))
-        _draw(screen, f"Project: {project} | Search", lines[-max(1, height - 2):], "Enter Search | Esc Cancel")
+        _draw(screen, f"Project: {project} | Search", lines[-max(1, height - 2):], "Enter Search | Esc Cancel", palette)
         key = next(keys, None)
         if key is None or key == "\x1b":
             return None
@@ -168,79 +193,155 @@ def _search_input(screen, project: str) -> str | None:
             draft += key
 
 
-def _run(screen, projects: dict[str, Path], active: str | None) -> None:
-    names = list(projects)
-    cursor = 0 if active is None and names else None
-    recent = _MemoryList(_read_recent(active, projects[active]) if active is not None else [])
-    search: tuple[str, _MemoryList] | None = None
+def _render(screen, project: str, view: _View, palette) -> int:
+    height, width = screen.getmaxyx()
+    visible = max(1, height - 2)
+    if view.kind == "dashboard":
+        stats = view.items[0] if view.items else dict(sessions=0, memories=0, prompts=0)
+        status = ("Could not read project statistics." if view.items is None else
+                  f"Sessions: {stats['sessions']}  |  Memories: {stats['memories']}  |  Prompts: {stats['prompts']}")
+        menu = [f"{'> ' if i == view.selected else '  '}{label}" for i, label in enumerate(_MENU)]
+        if visible < len(menu) + 2:
+            slots = max(1, visible - 1)
+            start = max(0, view.selected - slots + 1)
+            rows = [status, *menu[start:start + slots]] if visible > 1 else [menu[view.selected]]
+        else:
+            rows = [f"Project: {project}", status, *menu]
+        title = ("MenSo | " + status if visible == 1 else "MenSo | Dashboard"
+                 if visible >= len(_MENU) + 2 else f"MenSo | Dashboard | {project}")
+        _draw(screen, title, rows, "j/k Move | Enter Select | / Search | v Sessions | p Projects | q Quit", palette)
+        return 0
 
+    if view.kind == "detail":
+        memory = view.detail
+        logical = ([str(memory["title"]), f"Created: {memory['created_at']}", "",
+                    *str(memory["content"]).replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+                   if memory else [view.label])
+        lines = [line for text in logical for line in _wrap_line(text, max(2, width - 1))]
+        limit = max(0, len(lines) - visible)
+        view.top = min(view.top, limit)
+        _draw(screen, "Memory detail", lines[view.top:view.top + visible],
+              view.notice or "j/k Scroll | c Copy | t Timeline | / Search | Esc Back", palette)
+        return limit
+
+    descriptions = {
+        "recent": ("", "No recent memories.", "Could not read recent memories."),
+        "search": ("", "No search results.", "Could not search memories."),
+        "sessions": ("Sessions", "No sessions.", "Could not read sessions."),
+        "session": ("Session detail", "No session memories.", "Could not read session memories."),
+        "timeline": ("Timeline", "No timeline memories.", "Could not read timeline."),
+    }
+    heading, empty, failed = descriptions[view.kind]
+    title = f"{heading} | Project: {project}" if heading else f"Project: {project}"
+    prefix = []
+    if view.label:
+        if height < 4:
+            title += f" | {view.label}"
+        else:
+            prefix.append(view.label)
+    rows = view.rows(max(1, visible - len(prefix))) if view.items else [failed if view.items is None else empty]
+    position = f"{view.selected + 1}/{len(view.items)} | " if view.items else ""
+    _draw(screen, title, prefix + rows, view.notice or (
+        f"{position}j/k Move | Enter Open | c Copy | t Timeline | / Search | Esc Back"
+    ), palette)
+    return 0
+
+
+def _run(screen, projects: dict[str, Path], active: str | None, *, dashboard: bool = True) -> None:
+    names = list(projects)
+    palette = _palette()
+    cursor = 0 if active is None and names else None
+
+    def open_view(kind, label="", item=None):
+        assert active is not None
+        return _View(kind, _read_view(active, projects[active], kind, item), label)
+
+    first = "dashboard" if dashboard else "recent"
+    stack = [open_view(first)] if active else []
     while True:
-        current = recent if search is None else search[1]
         if cursor is not None:
             height, _ = screen.getmaxyx()
             visible = max(1, height - 2)
             start = max(0, cursor - visible + 1)
-            options = [
-                f"{'> ' if index == cursor else '  '}{name}"
-                for index, name in enumerate(names[start:start + visible], start)
-            ]
-            _draw(screen, "Select a project", options, "Up/Down Move | Enter Select | Esc Cancel | q Quit")
-        elif not names:
-            _draw(screen, "No projects enabled", ["Add projects to ~/.config/menso/tui-projects.json."], "q Quit")
+            options = [f"{'> ' if i == cursor else '  '}{name}"
+                       for i, name in enumerate(names[start:start + visible], start)]
+            _draw(screen, "Select a project", options, "j/k Move | Enter Select | Esc Cancel | q Quit", palette)
         elif active is None:
-            _draw(screen, "No project selected", [], "p Projects | q Quit")
+            _draw(screen, "No project selected" if names else "No projects enabled",
+                  [] if names else ["Add projects to ~/.config/menso/tui-projects.json."],
+                  "p Projects | q Quit" if names else "q Quit", palette)
         else:
-            height, _ = screen.getmaxyx()
-            heading = f"Project: {active}"
-            prefix = []
-            if search is not None:
-                query_label = f"Query: {search[0]}"
-                if height < 4:
-                    heading += f" | {query_label}"
-                else:
-                    prefix = [query_label]
-            if current.items is None:
-                rows = ["Could not read recent memories." if search is None else "Could not search memories."]
-            elif not current.items:
-                rows = ["No recent memories." if search is None else "No search results."]
-            else:
-                rows = current.rows(max(1, height - 2 - len(prefix)))
-            navigation = "Up/Down Move | Enter Open | " if current.items else ""
-            action = "/ Search" if search is None else "Esc Recent"
-            _draw(screen, heading, prefix + rows, f"{navigation}{action} | p Projects | q Quit")
+            current = stack[-1]
+            limit = _render(screen, active, current, palette)
 
         key = screen.getch()
-        if key in (ord("q"), -1):
+        if key == -1 or key == ord("q"):
             return
-        if cursor is None:
-            if key == ord("p") and names:
-                cursor = names.index(active) if active is not None else 0
-            elif key == 27 and search is not None:
-                search = None
-            elif key == ord("/") and active is not None and search is None:
-                query = _search_input(screen, active)
-                if query is not None:
-                    search = query, _MemoryList(_read_search(active, projects[active], query))
-            elif active is not None and current.items:
-                if key == curses.KEY_UP:
-                    current.selected = max(0, current.selected - 1)
-                elif key == curses.KEY_DOWN:
-                    current.selected = min(len(current.items) - 1, current.selected + 1)
-                elif key in _ENTER:
-                    if _show_detail(screen, active, projects[active], current.items[current.selected][0]):
-                        return
-        elif key == 27:
-            cursor = None
-        elif key == curses.KEY_UP:
-            cursor = max(0, cursor - 1)
-        elif key == curses.KEY_DOWN:
-            cursor = min(len(names) - 1, cursor + 1)
-        elif key in _ENTER:
-            selected = names[cursor]
-            if active != selected:
-                active, recent = selected, _MemoryList(_read_recent(selected, projects[selected]))
-                search = None
-            cursor = None
+        if cursor is not None:
+            if key == 27:
+                cursor = None
+            elif key in _UP:
+                cursor = max(0, cursor - 1)
+            elif key in _DOWN:
+                cursor = min(len(names) - 1, cursor + 1)
+            elif key in _ENTER:
+                if active != names[cursor]:
+                    active = names[cursor]
+                    stack = [open_view(first)]
+                cursor = None
+            continue
+        if key == ord("p") and names:
+            cursor = names.index(active) if active is not None else 0
+            continue
+        if active is None:
+            continue
+        current.notice = ""
+        if key == 27 and len(stack) > 1:
+            stack.pop()
+        elif key == ord("h") and current.kind != "dashboard":
+            stack = [open_view("dashboard")]
+        elif key == ord("v") and current.kind != "sessions":
+            stack.append(open_view("sessions"))
+        elif key in _SEARCH or (current.kind == "dashboard" and key in _ENTER and current.selected == 1):
+            query = _search_input(screen, active, palette)
+            if query is not None:
+                results = _View("search", _read_search(active, projects[active], query), f"Query: {query}")
+                if current.kind == "search":
+                    stack[-1] = results
+                else:
+                    stack.append(results)
+        elif current.kind == "dashboard":
+            if key in _ENTER:
+                stack.append(open_view("recent" if current.selected == 0 else "sessions"))
+            elif key in _UP + _DOWN:
+                current.selected = min(len(_MENU) - 1, max(0, current.selected + (-1 if key in _UP else 1)))
+        elif current.kind == "detail" or current.items:
+            item = current.detail if current.kind == "detail" else current.items[current.selected]
+            if key in _UP + _DOWN:
+                delta = -1 if key in _UP else 1
+                if current.kind == "detail":
+                    current.top = min(limit, max(0, current.top + delta))
+                else:
+                    current.selected = min(len(current.items) - 1, max(0, current.selected + delta))
+            elif key in _ENTER and current.kind == "sessions":
+                # The session may not belong to this project anymore. Never
+                # reuse its cached list summary in the newly opened view.
+                stack.append(open_view("session", item=item["id"]))
+            elif item and isinstance(item["id"], int):
+                if key in _ENTER and current.kind != "detail":
+                    stack.append(_detail(active, projects[active], item["id"]))
+                elif key == ord("t"):
+                    timeline = open_view("timeline", f"Anchor: #{item['id']}", item["id"])
+                    timeline.selected = next((i for i, row in enumerate(timeline.items or [])
+                                              if row["id"] == item["id"]), 0)
+                    stack.append(timeline)
+                elif key == ord("c"):
+                    # Search results and timelines are snapshots; recheck ownership at copy time.
+                    fresh = _detail(active, projects[active], item["id"]).detail
+                    current.notice = (
+                        "Copy sent to terminal."
+                        if fresh and _copy_clipboard(str(fresh["content"])) else "Could not copy memory."
+                    )
 
 
 def main() -> int:

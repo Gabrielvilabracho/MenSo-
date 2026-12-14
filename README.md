@@ -337,7 +337,7 @@ supports authorized reads, but no new observations, summaries or captured
 messages can be saved to it. Deleting a chat, closing a window, reloading,
 disconnecting MCP, or unloading the plugin does not end a MenSo session.
 
-## Browse recent memories in the terminal
+## Explore MenSo in the terminal
 
 Use `~/.config/menso/tui-projects.json` to list the projects enabled for
 reading in the TUI. Map each MenSo project key to an absolute SQLite
@@ -370,21 +370,28 @@ python -m menso.tui
 If running from a source checkout, set `PYTHONPATH` to the MenSo checkout
 path before launching from another project's directory.
 
-The TUI shows recent titles for the detected project, or opens the project
-selector without opening a database if no enabled project was detected.
+MenSo opens a dashboard for the detected project, with counts for visible
+sessions, memories, and captured prompts. Prompt text is not shown. If no
+enabled project is detected, the project selector opens without reading a
+database. The dashboard never opens the other projects in the background,
+even when multiple project keys share one database.
 
 | View | Keys |
 | --- | --- |
-| Recent memories | Up/Down selects a title, `Enter` opens its detail, `/` opens search, and `p` opens the project selector. |
+| Dashboard | `j`/`k` or Up/Down moves through the menu, `Enter` opens a view, `/` or `s` searches, and `v` opens sessions. |
+| Recent memories | Preview observations, with active sessions first. `Enter` opens the detail, `t` opens the timeline around the selection, and `c` requests a clipboard copy. |
 | Search input | Type a query and press `Enter` to search the current project. Blank queries are not submitted. `Esc` cancels; `p` and `q` are ordinary text here. |
-| Search results | Up/Down selects a result, `Enter` opens its detail, `Esc` returns to recents, and `p` opens the project selector. |
-| Memory detail | Up/Down scrolls the title, creation date, and wrapped content. `Esc` returns to the same selection and position in recents or search results. |
-| Project selector | Up/Down moves, `Enter` switches projects, and `Esc` cancels without switching. |
+| Search results | Browse ranked results. `Enter`, `t`, and `c` work as in recents; `Esc` returns to the previous view. |
+| Memory detail | `j`/`k` or Up/Down scrolls wrapped content. Use `c` to copy, `t` for the timeline, or `Esc` to go back. |
+| Timeline | Browse up to ten memories before and after the selected memory, within the active project. |
+| Sessions and session detail | Active sessions are marked and listed first. `Enter` shows a selected session's memories in chronological order. |
+| Project selector | `p` opens the selector. `Enter` switches projects; `Esc` cancels without opening the highlighted database. |
 
-Press `q` to quit outside search input. Cancelling the project selector
-preserves the current search. Switching projects clears the query, results,
-and selection, and returns to the new project's recent list. The TUI never
-creates a database or session and does not edit memories.
+Use `h` to return to the dashboard and `q` to quit outside search input.
+Confirming a different project clears the previous view stack. Copy sends
+the selected memory to the terminal's clipboard handler only when you
+press `c`; the terminal must allow OSC 52. The TUI does not create a
+database or session, modify memories, or require a running server.
 
 ## Exchange memories manually
 
