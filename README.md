@@ -162,6 +162,35 @@ The tunnel does not replace MenSo authentication: the pilot still requires Beare
 
 Run local checks with `.venv/bin/python -B -m unittest discover -s tests -p test_pilot_tunnel.py -v` and, when available, `cfn-lint -r eu-west-1 -t deploy/aws/pilot-tunnel.json`. These are static checks, not effective AWS authorization. Before enabling pilot access, verify that the approved role can start and terminate its own tunnel, and that omitting the document, targeting another node, selecting a different document, supplying `portNumber` or `host`, or accessing someone else's session fails. Confirm the tunnel reaches only MenSo's loopback listener and that `/mcp` still rejects requests without a valid Bearer token.
 
+#### Linux pilot image recipe (blocked on inputs)
+
+The [input manifest](deploy/linux/pilot-image-inputs.json) records the current deployment files by step and SHA-256. It is intentionally incomplete and cannot drive an install. **Do not overwrite or use the step 29.10 `rc1` as the complete candidate:** it lacks the newer backup commands and units.
+
+| Input | What must be approved before building |
+|---|---|
+| MenSo release | A new release ID and SHA-256 for each listed source file, including the schema and requirements, from the approved release. |
+| Offline Python dependencies | A complete set of CPython 3.12 Linux ARM64-compatible wheels, including transitive dependencies. In `wheels`, map each versioned wheel filename to its SHA-256; put the files in the input directory's `wheels/` subdirectory. Do not copy a macOS virtual environment. |
+| AWS CLI and SSM Agent | For each tool, set `mode`, exact `version`, and `sha256`. In `base` mode, add `path` for the approved preinstalled executable and hash its resolved file. In `local` mode, supply the approved `awscli-arm64.zip` or `amazon-ssm-agent-arm64.deb` in the input root and hash that installer instead. The minimum versions are AWS CLI 2.17.34 and SSM Agent 3.3.40.0; those floors are not approvals. Do not mix Snap and Debian installs of SSM Agent. |
+
+Use an independently reviewed manifest and local inputs from trusted sources; hashes verify the bytes against that manifest, not the publisher's identity. Keep source and deployment paths as listed. The recipe is for a **fresh, disposable, network-disconnected Ubuntu 24.04 ARM64 builder**, as root, with CPython 3.12 and `venv` support, systemd, util-linux, and any package prerequisites already present. Do not put credentials, data, or mounted data disks on the builder.
+
+Once all inputs are approved, run **only on that builder**, not on the Mac:
+
+```sh
+/usr/bin/python3.12 -I -B deploy/linux/install_pilot_image.py \
+  --manifest /path/to/approved-manifest.json --inputs /path/to/local-inputs
+```
+
+The installer verifies and stages the local inputs before installing anything. It installs only the listed wheels, without an index or dependency resolution, checks the installed packages, and records the manifest under the root-owned `/opt/menso/releases/<release>/`. It publishes `/opt/menso/current` only after a successful install. The `menso` system user cannot write the release. All three units are masked; the installer does not start or enable them, configure a project or a volume, or create a database or verifier. A failed build may leave partial files or packages: discard that builder instead of capturing it or retrying the recipe on it.
+
+**After boot:**
+
+1. Confirm all three MenSo units are masked. Identify and mount the intended encrypted data volume, verify its filesystem UUID, and keep the underlying root mount path unwritable by `menso`.
+2. Configure the project and privately provision the Bearer verifier. Set `MENSO_DATA_UUID`, `MENSO_BACKUP_BUCKET`, and `MENSO_BACKUP_PREFIX` in `/etc/menso/pilot.env`; create `.menso-backups` only on the mounted volume. Confirm the instance profile and SSM Agent registration separately.
+3. Unmask and start only `menso.service`. Verify its authenticated loopback listener. Only then unmask the backup service and timer, verify the backup path, and enable the timer. Follow the earlier mount and permission requirements.
+
+The local Python tests use synthetic files and mocked commands. A real install and boot check on an authorized Ubuntu ARM64 builder, including package compatibility, ownership and effective systemd masks, are still required before capturing an AMI.
+
 ### Project and session settings
 
 - `--project-dir` is the client's working directory, not the directory containing the server code. MenSo looks for `.menso/config.json` with a `project` field first, then falls back to the Git root name.
