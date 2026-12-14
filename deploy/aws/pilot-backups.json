@@ -1,0 +1,158 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "MenSo private pilot backup bucket and policy for eu-west-1.",
+  "Parameters": {
+    "BackupBucketName": {
+      "Type": "String",
+      "Description": "Approved private backup bucket name; use the same value as in the pilot network.",
+      "AllowedPattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    },
+    "BackupPrefix": {
+      "Type": "String",
+      "Description": "Backup key prefix without leading or trailing slash; use the same value as in the pilot network.",
+      "AllowedPattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$"
+    },
+    "S3EndpointId": {
+      "Type": "String",
+      "Description": "Physical ID of the S3Endpoint gateway in the pilot network stack.",
+      "AllowedPattern": "^vpce-[0-9a-f]+$"
+    },
+    "BackupWriterRoleArn": {
+      "Type": "String",
+      "Description": "IAM role ARN of the future EC2 instance profile, not an STS session ARN.",
+      "AllowedPattern": "^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@-]+(/[A-Za-z0-9_+=,.@-]+)*$"
+    },
+    "BackupRestoreRoleArn": {
+      "Type": "String",
+      "Description": "Separate IAM role ARN used by the restore environment, not an STS session ARN.",
+      "AllowedPattern": "^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@-]+(/[A-Za-z0-9_+=,.@-]+)*$"
+    }
+  },
+  "Rules": {
+    "DistinctBackupRoles": {
+      "Assertions": [{
+        "Assert": {
+          "Fn::Not": [{ "Fn::Equals": [{ "Ref": "BackupWriterRoleArn" }, { "Ref": "BackupRestoreRoleArn" }] }]
+        },
+        "AssertDescription": "Backup writer and restore roles must be distinct."
+      }]
+    }
+  },
+  "Resources": {
+    "BackupBucket": {
+      "Type": "AWS::S3::Bucket",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "BucketName": { "Ref": "BackupBucketName" },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "IgnorePublicAcls": true,
+          "BlockPublicPolicy": true,
+          "RestrictPublicBuckets": true
+        },
+        "OwnershipControls": { "Rules": [{ "ObjectOwnership": "BucketOwnerEnforced" }] },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [{
+            "ServerSideEncryptionByDefault": { "SSEAlgorithm": "AES256" }
+          }]
+        },
+        "LifecycleConfiguration": {
+          "Rules": [{
+            "Id": "ExpirePilotBackups",
+            "Prefix": { "Fn::Sub": "${BackupPrefix}/" },
+            "Status": "Enabled",
+            "ExpirationInDays": 14
+          }]
+        }
+      }
+    },
+    "BackupBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "Bucket": { "Ref": "BackupBucket" },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyInsecureTransport",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [{ "Fn::GetAtt": ["BackupBucket", "Arn"] }, { "Fn::Sub": "${BackupBucket.Arn}/*" }],
+              "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+            },
+            {
+              "Sid": "DenyWriterOutsideEndpoint",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:PutObject",
+              "Resource": { "Fn::Sub": "${BackupBucket.Arn}/*" },
+              "Condition": {
+                "ArnEquals": { "aws:PrincipalArn": { "Ref": "BackupWriterRoleArn" } },
+                "StringNotEquals": { "aws:SourceVpce": { "Ref": "S3EndpointId" } }
+              }
+            },
+            {
+              "Sid": "DenyUnconditionalBackupPut",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:PutObject",
+              "Resource": { "Fn::Sub": "${BackupBucket.Arn}/${BackupPrefix}/*" },
+              "Condition": { "StringNotEquals": { "s3:if-none-match": "*" } }
+            },
+            {
+              "Sid": "DenyWriterNonPut",
+              "Effect": "Deny",
+              "Principal": "*",
+              "NotAction": "s3:PutObject",
+              "Resource": [{ "Fn::GetAtt": ["BackupBucket", "Arn"] }, { "Fn::Sub": "${BackupBucket.Arn}/*" }],
+              "Condition": { "ArnEquals": { "aws:PrincipalArn": { "Ref": "BackupWriterRoleArn" } } }
+            },
+            {
+              "Sid": "DenyRestoreNonGet",
+              "Effect": "Deny",
+              "Principal": "*",
+              "NotAction": "s3:GetObject",
+              "Resource": [{ "Fn::GetAtt": ["BackupBucket", "Arn"] }, { "Fn::Sub": "${BackupBucket.Arn}/*" }],
+              "Condition": { "ArnEquals": { "aws:PrincipalArn": { "Ref": "BackupRestoreRoleArn" } } }
+            },
+            {
+              "Sid": "DenyPilotRolesOutsidePrefix",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": ["s3:PutObject", "s3:GetObject"],
+              "NotResource": { "Fn::Sub": "${BackupBucket.Arn}/${BackupPrefix}/*" },
+              "Condition": {
+                "ArnEquals": { "aws:PrincipalArn": [{ "Ref": "BackupWriterRoleArn" }, { "Ref": "BackupRestoreRoleArn" }] }
+              }
+            },
+            {
+              "Sid": "AllowBackupPut",
+              "Effect": "Allow",
+              "Principal": { "AWS": { "Ref": "BackupWriterRoleArn" } },
+              "Action": "s3:PutObject",
+              "Resource": { "Fn::Sub": "${BackupBucket.Arn}/${BackupPrefix}/*" },
+              "Condition": {
+                "StringEquals": { "aws:SourceVpce": { "Ref": "S3EndpointId" }, "s3:if-none-match": "*" }
+              }
+            },
+            {
+              "Sid": "AllowBackupRestore",
+              "Effect": "Allow",
+              "Principal": { "AWS": { "Ref": "BackupRestoreRoleArn" } },
+              "Action": "s3:GetObject",
+              "Resource": { "Fn::Sub": "${BackupBucket.Arn}/${BackupPrefix}/*" }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "BackupBucketName": { "Value": { "Ref": "BackupBucket" } },
+    "BackupPrefix": { "Value": { "Ref": "BackupPrefix" } }
+  }
+}

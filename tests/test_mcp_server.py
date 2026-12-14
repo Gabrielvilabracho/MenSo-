@@ -409,6 +409,16 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"--port requires --transport streamable-http", result.stderr)
                 self.assertFalse(self.db_path.exists())
 
+    def test_http_auth_flag_is_rejected_in_stdio(self):
+        result = subprocess.run(
+            [sys.executable, "-B", str(_SERVER), "--project-dir", str(self.project_dir),
+             "--database", str(self.db_path), "--http-auth-verifier", str(self.root / "verifier")],
+            input=b"", capture_output=True, timeout=5,
+        )
+        self.assertEqual((result.returncode, result.stdout), (2, b""))
+        self.assertIn(b"--http-auth-verifier requires --transport streamable-http.", result.stderr)
+        self.assertFalse(self.db_path.exists())
+
     async def test_stdio_prompt_search_requires_explicit_flag(self):
         config = self.project_dir / ".menso" / "config.json"
         config.write_text('{"project":"client-project","allow_prompt_search":true}', encoding="utf-8")

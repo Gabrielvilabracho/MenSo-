@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "release": null,
+  "menso": {
+    "mcp_server.py": { "sha256": null },
+    "schema.sql": { "sha256": null },
+    "requirements.txt": { "sha256": null },
+    "menso/__init__.py": { "sha256": null },
+    "menso/exchange.py": { "sha256": null },
+    "menso/opencode_ids.py": { "sha256": null },
+    "menso/service.py": { "sha256": null },
+    "menso/session.py": { "sha256": null },
+    "menso/storage.py": { "sha256": null },
+    "menso/tui.py": { "sha256": null },
+    "menso/tui_projects.py": { "sha256": null }
+  },
+  "deployment": {
+    "deploy/linux/check_data_volume.py": {
+      "version": "29.19-input", "sha256": "b1e1d10d91eef9301982c13533bee87f4a7e5234eb089aeedee1407b1e5aeab3"
+    },
+    "deploy/linux/menso.service": {
+      "version": "29.19-input", "sha256": "d667782bc16a12f2a7d0318d997ca2afec31ae958943e901ff35099cf6e5c78b"
+    },
+    "deploy/linux/backup_sqlite.py": {
+      "version": "29.19", "sha256": "298d6c3373209dd7c376201dd141eb595a6b3ee2ae5bcf35cbfaa3d4d2b97229"
+    },
+    "deploy/linux/upload_backup.py": {
+      "version": "29.20", "sha256": "b13e7f867f297ae3b27d92ba28fd8989b40093a303bfdb8480e20dd4def27fa1"
+    },
+    "deploy/linux/backup_job.py": {
+      "version": "29.21", "sha256": "1d4ebe3a3698c1c89cb91c9064bb408ec5955a8fd9db6f7bebc5bb32859c41b0"
+    },
+    "deploy/linux/menso-backup.service": {
+      "version": "29.21", "sha256": "47f9d426fbb09437ee3c4f8c6b0f70f42bed3861567544ee4f40f67956f538fb"
+    },
+    "deploy/linux/menso-backup.timer": {
+      "version": "29.21", "sha256": "b7accfc6eb685e6300a7f8a4b15b76f599b2239e00820555a7431e2254d9269f"
+    }
+  },
+  "wheels": {},
+  "aws_cli": null,
+  "ssm_agent": null
+}

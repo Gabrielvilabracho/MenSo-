@@ -1,0 +1,121 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "MenSo eu-west-1 pilot EC2 role and instance profile, shared by SSM Agent and backup writes for synthetic data only.",
+  "Parameters": {
+    "BackupBucketName": {
+      "Type": "String",
+      "Description": "Approved private backup bucket name from the pilot network parameters. The bucket need not exist yet.",
+      "AllowedPattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    },
+    "BackupPrefix": {
+      "Type": "String",
+      "Description": "Backup key prefix from the pilot network parameters, without leading or trailing slash.",
+      "AllowedPattern": "^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$"
+    },
+    "SsmEndpointId": {
+      "Type": "String",
+      "Description": "Physical ID of the SsmEndpoint interface endpoint in the pilot network stack.",
+      "AllowedPattern": "^vpce-[0-9a-f]+$"
+    },
+    "SsmMessagesEndpointId": {
+      "Type": "String",
+      "Description": "Physical ID of the SsmMessagesEndpoint interface endpoint in the pilot network stack.",
+      "AllowedPattern": "^vpce-[0-9a-f]+$"
+    },
+    "S3EndpointId": {
+      "Type": "String",
+      "Description": "Physical ID of the S3Endpoint gateway in the pilot network stack.",
+      "AllowedPattern": "^vpce-[0-9a-f]+$"
+    }
+  },
+  "Resources": {
+    "PilotInstanceRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "Service": "ec2.amazonaws.com" },
+            "Action": "sts:AssumeRole"
+          }]
+        },
+        "Policies": [{
+          "PolicyName": "MenSoPilotAgentAndBackupWrite",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Sid": "ReportInstanceHeartbeat",
+                "Effect": "Allow",
+                "Action": "ssm:UpdateInstanceInformation",
+                "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*" },
+                "Condition": {
+                  "StringEquals": {
+                    "aws:RequestedRegion": { "Ref": "AWS::Region" },
+                    "aws:SourceVpce": { "Ref": "SsmEndpointId" }
+                  }
+                }
+              },
+              {
+                "Sid": "ManageAgentChannels",
+                "Effect": "Allow",
+                "Action": [
+                  "ssmmessages:CreateControlChannel",
+                  "ssmmessages:CreateDataChannel",
+                  "ssmmessages:OpenControlChannel"
+                ],
+                "Resource": "*",
+                "Condition": {
+                  "StringEquals": {
+                    "aws:RequestedRegion": { "Ref": "AWS::Region" },
+                    "aws:SourceVpce": { "Ref": "SsmMessagesEndpointId" }
+                  }
+                }
+              },
+              {
+                "Sid": "OpenAgentDataChannel",
+                "Effect": "Allow",
+                "Action": "ssmmessages:OpenDataChannel",
+                "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:session/*" },
+                "Condition": {
+                  "StringEquals": {
+                    "aws:RequestedRegion": { "Ref": "AWS::Region" },
+                    "aws:SourceVpce": { "Ref": "SsmMessagesEndpointId" }
+                  }
+                }
+              },
+              {
+                "Sid": "WritePilotBackups",
+                "Effect": "Allow",
+                "Action": "s3:PutObject",
+                "Resource": { "Fn::Sub": "arn:${AWS::Partition}:s3:::${BackupBucketName}/${BackupPrefix}/*" },
+                "Condition": {
+                  "StringEquals": {
+                    "aws:SourceVpce": { "Ref": "S3EndpointId" },
+                    "s3:if-none-match": "*"
+                  },
+                  "Bool": { "aws:SecureTransport": "true" }
+                }
+              }
+            ]
+          }
+        }]
+      }
+    },
+    "PilotInstanceProfile": {
+      "Type": "AWS::IAM::InstanceProfile",
+      "Properties": { "Roles": [{ "Ref": "PilotInstanceRole" }] }
+    }
+  },
+  "Outputs": {
+    "InstanceProfileName": {
+      "Description": "Instance profile name for the pilot compute template.",
+      "Value": { "Ref": "PilotInstanceProfile" }
+    },
+    "BackupWriterRoleArn": {
+      "Description": "EC2 writer role ARN for the pilot backup bucket policy.",
+      "Value": { "Fn::GetAtt": ["PilotInstanceRole", "Arn"] }
+    }
+  }
+}
